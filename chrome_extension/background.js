@@ -1,353 +1,170 @@
+const browser = globalThis.browser ?? globalThis.chrome;
+const isFirefox = typeof browser.runtime.getBrowserInfo === "function";
+
 let capturedData = {
   issueToken: null,
   cookies: null,
   listening: false,
 };
 
-/*
- * Google authentication cookies that may be required to keep
- * the Nest issueToken flow usable for longer periods.
- *
- * We still prefer the exact Cookie header Chrome sends with
- * the issueToken request. These are only used to supplement
- * cookies that Chrome has stored but did not include there.
- */
-const GOOGLE_AUTH_COOKIES = new Set([
-  "SID",
-  "HSID",
-  "SSID",
-  "APISID",
-  "SAPISID",
+const debugLogs = [];
+function log(msg) {
+  const entry = `${new Date().toISOString().substring(11, 23)} ${msg}`;
+  console.log("[nest-auth]", msg);
+  debugLogs.push(entry);
+  if (debugLogs.length > 200) debugLogs.shift();
+}
 
-  "__Secure-1PSID",
-  "__Secure-3PSID",
-
-  "__Secure-1PAPISID",
-  "__Secure-3PAPISID",
-
-  "__Secure-1PSIDTS",
-  "__Secure-3PSIDTS",
-
-  "__Secure-1PSIDCC",
-  "__Secure-3PSIDCC",
-
-  "SIDCC",
+const FIRST_PARTY_AUTH_COOKIES = new Set([
+  "SID", "HSID", "SSID", "APISID", "SAPISID",
 ]);
 
-function startListening() {
-  capturedData = {
-    issueToken: null,
-    cookies: null,
-    listening: true,
-  };
+// Used when the Cookie header is unavailable, so only Google sign-in cookies
+// are exported instead of every accounts.google.com cookie.
+const GOOGLE_SESSION_COOKIES = new Set([
+  ...FIRST_PARTY_AUTH_COOKIES,
+  "SIDCC", "NID", "OSID", "__Secure-OSID", "LSID", "__Host-GAPS",
+  "ACCOUNT_CHOOSER", "SMSV",
+]);
+// Matches the __Secure-/__Host- 1P/3P variants (PSID, PSIDTS, PSIDCC, PSIDRTS,
+// PAPISID, PLSID); Google adds to this family over time.
+const GOOGLE_SESSION_COOKIE_PATTERN = /^__(Secure|Host)-\dP(SID|APISID|LSID)/;
 
-  if (
-    !chrome.webRequest.onBeforeRequest.hasListener(
-      captureIssueToken
-    )
-  ) {
-    chrome.webRequest.onBeforeRequest.addListener(
-      captureIssueToken,
-      {
-        urls: [
-          "https://accounts.google.com/o/oauth2/iframerpc*",
-        ],
-        types: [
-          "xmlhttprequest",
-          "sub_frame",
-          "main_frame",
-        ],
-      }
-    );
+function isGoogleSessionCookie(name) {
+  return GOOGLE_SESSION_COOKIES.has(name) || GOOGLE_SESSION_COOKIE_PATTERN.test(name);
+}
+
+function startListening() {
+  capturedData = { issueToken: null, cookies: null, listening: true };
+
+  if (!browser.webRequest.onBeforeRequest.hasListener(captureIssueToken)) {
+    browser.webRequest.onBeforeRequest.addListener(captureIssueToken, {
+      urls: ["https://accounts.google.com/o/oauth2/iframerpc*"],
+      types: ["xmlhttprequest", "sub_frame", "main_frame"],
+    });
   }
 
-  if (
-    !chrome.webRequest.onSendHeaders.hasListener(
-      captureRequestCookies
-    )
-  ) {
-    chrome.webRequest.onSendHeaders.addListener(
+  if (!browser.webRequest.onSendHeaders.hasListener(captureRequestCookies)) {
+    const extraOpts = isFirefox ? ["requestHeaders"] : ["requestHeaders", "extraHeaders"];
+    browser.webRequest.onSendHeaders.addListener(
       captureRequestCookies,
       {
-        urls: [
-          "https://accounts.google.com/o/oauth2/iframerpc*",
-        ],
-        types: [
-          "xmlhttprequest",
-          "sub_frame",
-          "main_frame",
-        ],
+        urls: ["https://accounts.google.com/o/oauth2/iframerpc*"],
+        types: ["xmlhttprequest", "sub_frame", "main_frame"],
       },
-      [
-        "requestHeaders",
-        "extraHeaders",
-      ]
+      extraOpts
     );
   }
 }
-
 
 function stopListening() {
   capturedData.listening = false;
-
-  if (
-    chrome.webRequest.onBeforeRequest.hasListener(
-      captureIssueToken
-    )
-  ) {
-    chrome.webRequest.onBeforeRequest.removeListener(
-      captureIssueToken
-    );
+  if (browser.webRequest.onBeforeRequest.hasListener(captureIssueToken)) {
+    browser.webRequest.onBeforeRequest.removeListener(captureIssueToken);
   }
-
-  if (
-    chrome.webRequest.onSendHeaders.hasListener(
-      captureRequestCookies
-    )
-  ) {
-    chrome.webRequest.onSendHeaders.removeListener(
-      captureRequestCookies
-    );
+  if (browser.webRequest.onSendHeaders.hasListener(captureRequestCookies)) {
+    browser.webRequest.onSendHeaders.removeListener(captureRequestCookies);
   }
 }
 
-
 function captureIssueToken(details) {
-  if (
-    details.url.includes("action=issueToken")
-  ) {
+  log(`onBeforeRequest: ${details.url.substring(0, 80)}`);
+  if (details.url.includes("action=issueToken")) {
+    log("issueToken captured");
     capturedData.issueToken = details.url;
     checkComplete();
   }
 }
 
-
 function captureRequestCookies(details) {
-  if (
-    !details.url.includes("action=issueToken")
-  ) {
-    return;
-  }
-
-  const cookieHeader =
-    details.requestHeaders?.find(
-      (header) =>
-        header.name.toLowerCase() === "cookie"
-    );
+  log(`onSendHeaders: ${details.url.substring(0, 80)}`);
+  if (!details.url.includes("action=issueToken")) return;
 
   const cookieMap = new Map();
 
-  /*
-   * First use the exact cookies Chrome actually sent
-   * with the issueToken request.
-   */
-  if (
-    cookieHeader &&
-    cookieHeader.value
-  ) {
-    cookieHeader.value
-      .split(";")
-      .forEach((pair) => {
-        const trimmed = pair.trim();
+  const cookieHeader = details.requestHeaders.find(
+    (h) => h.name.toLowerCase() === "cookie"
+  );
+  log(`cookie header found: ${!!cookieHeader} | headers: ${details.requestHeaders.map(h => h.name).join(", ")}`);
 
-        const eqIdx =
-          trimmed.indexOf("=");
-
-        if (eqIdx <= 0) {
-          return;
-        }
-
-        const name =
-          trimmed.substring(
-            0,
-            eqIdx
-          );
-
-        const value =
-          trimmed.substring(
-            eqIdx + 1
-          );
-
-        if (name) {
-          cookieMap.set(
-            name,
-            value
-          );
-        }
-      });
+  if (cookieHeader) {
+    cookieHeader.value.split("; ").forEach((pair) => {
+      const eqIdx = pair.indexOf("=");
+      if (eqIdx > 0) {
+        cookieMap.set(pair.substring(0, eqIdx), pair.substring(eqIdx + 1));
+      }
+    });
+    log(`cookies from header: ${cookieMap.size}`);
   }
 
-  /*
-   * Supplement the request with important Google
-   * authentication cookies stored by Chrome.
-   *
-   * We deliberately do NOT copy every Google cookie.
-   * Only the authentication/session families that are
-   * relevant to this login mechanism are added.
-   */
-  chrome.cookies.getAll(
-    {
-      domain: ".google.com",
-    },
-    (cookies) => {
-
-      if (
-        chrome.runtime.lastError
-      ) {
-        console.error(
-          "Unable to read Google cookies:",
-          chrome.runtime.lastError
-        );
+  browser.cookies.getAll({ url: "https://accounts.google.com" }).then((cookies) => {
+    log(`cookies.getAll: ${cookies?.length ?? 0} cookies [${cookies?.map(c => c.name).join(", ")}]`);
+    if (cookies) {
+      const fromHeader = cookieMap.size > 0;
+      for (const c of cookies) {
+        if (cookieMap.has(c.name)) continue;
+        const relevant = fromHeader
+          ? FIRST_PARTY_AUTH_COOKIES.has(c.name)
+          : isGoogleSessionCookie(c.name);
+        if (relevant) cookieMap.set(c.name, c.value);
       }
-
-      if (cookies) {
-
-        for (
-          const cookie of cookies
-        ) {
-
-          if (
-            GOOGLE_AUTH_COOKIES.has(
-              cookie.name
-            ) &&
-            !cookieMap.has(
-              cookie.name
-            )
-          ) {
-
-            cookieMap.set(
-              cookie.name,
-              cookie.value
-            );
-          }
-
-        }
-
-      }
-
-      /*
-       * Only complete the capture if we actually
-       * collected useful cookies.
-       */
-      if (
-        cookieMap.size > 0
-      ) {
-
-        capturedData.cookies =
-          Array.from(
-            cookieMap.entries()
-          )
-            .map(
-              ([name, value]) =>
-                `${name}=${value}`
-            )
-            .join("; ");
-
-      }
-
-      checkComplete();
     }
-  );
-}
 
+    log(`final cookieMap: ${cookieMap.size} keys [${[...cookieMap.keys()].join(", ")}]`);
+    if (cookieMap.size === 0) {
+      log("WARNING: no cookies found, aborting");
+      return;
+    }
+
+    capturedData.cookies = Array.from(cookieMap.entries())
+      .map(([name, value]) => `${name}=${value}`)
+      .join("; ");
+
+    checkComplete();
+  });
+}
 
 function checkComplete() {
-  if (
-    capturedData.issueToken &&
-    capturedData.cookies
-  ) {
-
+  if (capturedData.issueToken && capturedData.cookies) {
     stopListening();
-
-    chrome.action.setBadgeText({
-      text: "✓",
-    });
-
-    chrome.action.setBadgeBackgroundColor({
-      color: "#4CAF50",
-    });
-
-    chrome.action.openPopup();
+    browser.action.setBadgeText({ text: "✓" });
+    browser.action.setBadgeBackgroundColor({ color: "#4CAF50" });
+    // Firefox (before 149) only allows openPopup() from a user gesture, and
+    // this runs from a webRequest callback, so rely on the badge there.
+    if (!isFirefox) {
+      browser.action.openPopup();
+    }
   }
 }
 
-
-chrome.runtime.onMessage.addListener(
-  (
-    message,
-    sender,
-    sendResponse
-  ) => {
-
-    if (
-      message.action ===
-      "startCapture"
-    ) {
-
-      startListening();
-
-      chrome.action.setBadgeText({
-        text: "...",
-      });
-
-      chrome.action.setBadgeBackgroundColor({
-        color: "#FF9800",
-      });
-
-      /*
-       * Open a fresh Nest tab so the Google OAuth
-       * issueToken request is generated again.
-       */
-      chrome.tabs.create(
-        {
-          url: "https://home.nest.com/",
-        },
-        () => {
-          sendResponse({
-            status: "started",
-          });
-        }
-      );
-
-      return true;
-    }
-
-
-    if (
-      message.action ===
-      "getStatus"
-    ) {
-      sendResponse(
-        capturedData
-      );
-
-      return false;
-    }
-
-
-    if (
-      message.action ===
-      "reset"
-    ) {
-
-      stopListening();
-
-      capturedData = {
-        issueToken: null,
-        cookies: null,
-        listening: false,
-      };
-
-      chrome.action.setBadgeText({
-        text: "",
-      });
-
-      sendResponse({
-        status: "reset",
-      });
-
-      return false;
-    }
-
+browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message.action === "getLogs") {
+    sendResponse({ logs: debugLogs.slice() });
+    return false;
   }
-);
+
+  if (message.action === "startCapture") {
+    log("startCapture received");
+    startListening();
+    browser.action.setBadgeText({ text: "..." });
+    browser.action.setBadgeBackgroundColor({ color: "#FF9800" });
+
+    browser.tabs.create({ url: "https://home.nest.com/" }).then(() => {
+      sendResponse({ status: "started" });
+    });
+    return true;
+  }
+
+  if (message.action === "getStatus") {
+    sendResponse(capturedData);
+    return false;
+  }
+
+  if (message.action === "reset") {
+    stopListening();
+    capturedData = { issueToken: null, cookies: null, listening: false };
+    browser.action.setBadgeText({ text: "" });
+    sendResponse({ status: "reset" });
+    return false;
+  }
+});

@@ -1,0 +1,17 @@
+update_auth:
+  name: Update authentication
+  description: Check new Google credentials (issue token and cookies) and, if Nest accepts them, save them and reload the integration.
+  fields:
+    issue_token:
+      name: Issue token
+      description: The full https://accounts.google.com/o/oauth2/iframerpc?action=issueToken... URL.
+      required: true
+      selector:
+        text:
+    cookies:
+      name: Cookies
+      description: The Cookie header sent with that request.
+      required: true
+      selector:
+        text:
+          multiline: true
